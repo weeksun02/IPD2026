@@ -3,6 +3,14 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include <freertos/queue.h>
+#include "secrets.h"
+#include "wifi_setup.h"
+#include "AppLink.h"
 
 // =====================================
 // 1. 압력센서 설정
@@ -120,19 +128,6 @@ unsigned long lastSyncTime = 0;
 
 void setupWireless() {
 
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-
-  delay(100);
-
-  if (esp_wifi_set_channel(
-        1, WIFI_SECOND_CHAN_NONE
-      ) != ESP_OK) {
-
-    Serial.println("WiFi 채널 설정 실패");
-    return;
-  }
-
   if (esp_now_init() != ESP_OK) {
 
     Serial.println("ESP-NOW 초기화 실패");
@@ -147,7 +142,7 @@ void setupWireless() {
     6
   );
 
-  peerInfo.channel = 1;
+  peerInfo.channel = 0;
   peerInfo.ifidx = WIFI_IF_STA;
   peerInfo.encrypt = false;
 
@@ -167,10 +162,11 @@ void setupWireless() {
 // =====================================
 
 void sendState() {
+  lastSyncTime = millis();
   if (!wirelessReady) return;
 
   WaterState state = {
-    (uint8_t)(waterOn && valvesReady),
+    (uint8_t)(waterOn && valvesReady && !petLock),
     (uint8_t)tempLevel,
     (uint8_t)flowLevel
   };
@@ -238,7 +234,7 @@ void setupValves() {
 
 void updateValves() {
 
-  if (!waterOn || !valvesReady) {
+  if (!waterOn || !valvesReady || petLock) {
 
     // 혼합수 밸브 먼저 닫기
     if (mixStatus == 0) {
@@ -286,7 +282,7 @@ void printStatus(int button, int pressure) {
   Serial.print("최대 센서 인식값: ");
   Serial.println(pressure);
 
-  if (waterOn && valvesReady) {
+  if (waterOn && valvesReady && !petLock) {
 
     Serial.println("밸브 상태: 열림 명령");
 
@@ -335,6 +331,10 @@ void printStatus(int button, int pressure) {
 
 void handleButton(int button, int pressure) {
 
+  if (petLock) {
+    queueBlocked();
+    return;
+  }
   if (!valvesReady) {
 
     Serial.println("밸브 모듈 연결 오류");
@@ -368,7 +368,15 @@ void handleButton(int button, int pressure) {
     // 시작/정지
     case 2:
 
-      waterOn = !waterOn;
+      if (waterOn) {
+        waterOn = false;
+        updateValves();
+        finishSession(tempLevel, flowLevel);
+      } else {
+        if (!canStartSession()) return;
+        beginSession();
+        waterOn = true;
+      }
       stateChanged = true;
 
       break;
@@ -452,7 +460,14 @@ void setup() {
 
   setupValves();
 
+  pinMode(0, INPUT_PULLUP);
+  WiFi.mode(WIFI_STA);
+  if (wifisetup::consumeSetupRequest() || !wifisetup::connectSaved()) {
+    wifisetup::runSetupMode("SUGO-mat-01");
+  }
+  configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com");
   setupWireless();
+  startAppLink();
 
   updateValves();
   sendState();
@@ -472,6 +487,31 @@ void setup() {
 // =====================================
 
 void loop() {
+  bool oldLock = petLock;
+  serviceAppLink();
+  if (petLock != oldLock) {
+    if (petLock && waterOn) {
+      waterOn = false;
+      updateValves();
+      finishSession(tempLevel, flowLevel);
+    }
+    for (int i=0;i<5;i++) {
+      armed[i]=false; isPressed[i]=false;
+      pressStartTime[i]=releaseStartTime[i]=0; peakPressure[i]=0;
+    }
+    sendState();
+    Serial.println(petLock ? "앱 잠금 / 연결 미확인" : "앱 잠금 해제");
+  }
+  static unsigned long bootAt=0;
+  if (digitalRead(0)==LOW) {
+    if (!bootAt) bootAt=millis();
+    if (millis()-bootAt>=3000) {
+      if (waterOn) { waterOn=false; updateValves(); finishSession(tempLevel,flowLevel); }
+      sendState();
+      wifisetup::requestSetupMode();
+    }
+  } else bootAt=0;
+
 
   if (millis() - lastSyncTime >= SYNC_INTERVAL) {
     sendState();
