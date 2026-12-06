@@ -103,6 +103,10 @@ void setup() {
 }
 
 void loop() {
+  // 공유기 채널을 따라가는 매트를 찾기 위해 수신 채널 순회.
+  static uint8_t channel=1;
+  static unsigned long lastHop=0;
+
   WaterState incoming;
   if (stateQueue != NULL &&
       xQueueReceive(stateQueue, &incoming, 0) == pdTRUE) {
@@ -122,6 +126,11 @@ void loop() {
     stateValid = false;
     updateLEDs();
     Serial.println("통신 끊김 - 상태 미확인, LED 소등");
+  }
+  if (!stateValid && millis()-lastHop >= 750) {
+    lastHop=millis();
+    channel=channel%13+1;
+    esp_wifi_set_channel(channel,WIFI_SECOND_CHAN_NONE);
   }
   delay(10);
 }
